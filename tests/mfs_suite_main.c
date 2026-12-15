@@ -43,6 +43,11 @@ extern int mfs_t_select (void);
 extern int mfs_t_yaw_stability (void);
 extern int mfs_t_fleet_clear (void);
 extern int mfs_t_thermal_137 (void);
+extern int mfs_t_composite_build (void);
+extern int mfs_t_composite_toggle (void);
+extern int mfs_t_composite_ab (void);
+extern int mfs_t_composite_odometry (void);
+extern int mfs_t_observer_alpha (void);
 static const mfs_test_entry_t registry [] = {
     {"teleop", mfs_t_teleop, false},
     {"mecanum", mfs_t_mecanum, false},
@@ -77,6 +82,22 @@ static const mfs_test_entry_t registry [] = {
     {"yaw_stability", mfs_t_yaw_stability, false},
     {"fleet_clear", mfs_t_fleet_clear, false},
     {"thermal_137", mfs_t_thermal_137, false},
+    /* MIG WP5 5.1 smoke gate: composite robot build. Smoke only until
+     * 5.3 green (A/B battery). Registered diag=false so it runs in --all
+     * but counted as blocking per suite contract. */
+    {"composite_build", mfs_t_composite_build, false},
+    /* MIG WP5 5.2 smoke gate: config toggle mfs robot.composite. Default
+     * 0 = child-body, 1 = composite. Registered diag=false. */
+    {"composite_toggle", mfs_t_composite_toggle, false},
+    /* MIG WP5 5.3 smoke gate: A/B battery — composite vs child-body,
+     * straight/strafe/pivot/settle within documented bands. Smoke only
+     * until all bands pass; then blocking. */
+    {"composite_ab", mfs_t_composite_ab, false},
+    /* MIG WP5 5.4: odometry gate -- composite robot odometry theta =
+     * integral of body angular velocity about Y. Child-body comparison for
+     * reference. Smoke only until 5.3 green. */
+    {"composite_odometry", mfs_t_composite_odometry, false},
+    {"observer_alpha", mfs_t_observer_alpha, false},
 };
 int main (int argc, char **argv) {
     if (argc > 1 && strcmp (argv [1], "--list") == 0) {
