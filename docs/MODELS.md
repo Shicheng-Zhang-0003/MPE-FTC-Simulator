@@ -208,16 +208,18 @@ for the solver math), so analytic mode builds NO roller bodies (6 bodies /
 
 ```
 a = normalize(chassis_R · roller_axle_local),  a.y = 0 (contact plane)
-v_slip = (v_wheel + ω × r_c) · a,   r_c = (0,-r_run,0)
-F = -a · f_max · clamp(v_slip / VREF, -1, 1)
-f_max = MU · N_static_share,   MU = 0.7, VREF = 0.05 m/s
+v_slip = (v_wheel + ω × r_c + dv_a_motor) · a,   r_c = (0,-r_run,0)
+J = m_eff * |v_slip|,   F = J/dt,   |F| <= f_max
+f_max = MU · N_static_share,   MU = 0.7
 ```
 
 Honesty case (why physics, not the retired `sin45·Στ/r` cheat): per-WHEEL
 force + `r_c × F` reaction torque (genuinely loads the motor) — never to
 the chassis; Coulomb-capped (`|F| ≤ MU·N`, static-share normal, documented
-~25% load-transfer error under hard accel); dissipative (`F ∝ −v_slip`,
+~25% load-transfer error under hard accel); dissipative (opposes slip,
 zero at zero slip — the cheat pushed at full stall with no motion);
+one-tick impulse closure below saturation (no VREF slider / limit cycle;
+the Coulomb cap binds only on genuine burnout);
 contact-gated at TRUE-CONTACT scale (patch bottom ≤ 1 cm, the slop scale —
 DESPOT-2026-09-28: was 5 cm of hover force); single tangential model
 (analytic hubs ship zero isotropic friction, engine supplies the normal
@@ -301,6 +303,33 @@ honestly claimed).
 - Partial-spawn unwind via body watermark + exact-index joint removal;
   per-wheel/per-roller wake (sleep never swallows traction); idle hold
   gated below 0.25 m/s.
+
+### 5a. Composite assembly (`mfs_robot_build_composite`, `ftc_robot_drive_composite`)
+
+The same robot exists as a single MIG composite body (WP5): chassis plus
+four wheel parts in one body, no joints. Model differences from §5:
+
+- **Authoring.** Wheel parts are identity-oriented discs authored in world
+  coordinates; `add_composite` rebases to the COM, so wheel offsets are
+  read back from the engine's COM-relative `composite_parts[].local_position`
+  pool. Wheel/roller body and joint ids stay −1 (there are none).
+- **Motors.** `motor_preset_apply()` runs in the builder; the composite
+  body carries the tire friction pair at body level (the solver reads
+  body-level friction for composite contacts — see
+  [COMPOSITE-PARITY] in `KNOWN_FAILURES.md`).
+- **Drive.** Wheel spin is an explicit MFS-side state
+  `composite_wheel_spin[]` (axle inertia `½·m·r²`), driven by the child
+  robot's per-wheel pipeline: observer → traction cut → motor update →
+  yaw correction × governor → slew → free-speed diode → idle brake →
+  mecanum impulse closure at the contact patch with
+  `m_eff = 1/(1/m_share + r²·invI_spin)`; the patch force reacts back on
+  the spin state, which integrates with rolling resistance. No torque is
+  applied to the composite body directly.
+- **Odometry.** The composite branch reads `composite_wheel_spin[i]` and
+  quantizes identically to the child path.
+- **Parity.** Composite vs body twin residual (2026-12-14): straight
+  +0.8%, pivot +4.1%, strafe −6.5%, half-forward −24.5% launch transient
+  (bounded, decays). Was +113%/+47% before the fix.
 
 ## 6. Game robot (`modules/module_1/mfs_module_1.c`, `.h`)
 

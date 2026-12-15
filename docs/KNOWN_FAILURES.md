@@ -299,6 +299,13 @@ it). Measured: armed rig converges to -0.33% (mean -0.03%), currents stay
 within ±1.5 A, and `odometry_yaw` (red on yaw magnitude) went green on
 the same change with nothing else touched.
 
+**2026-11-29 substep correction:** the filter gain is now
+`alpha = dt/(5/60 + dt)`, with the canonical `dt=1/60` special-cased to
+the exact historical `1/6`. True substeps therefore preserve a 5/60 s
+physical time constant instead of freezing the tick-count gain; the
+`observer_alpha` MFS gate pins both the canonical constant and the scaled
+shorter-tick values.
+
 **Blast radius, adjudicated (not asserted):** `tank` moved (2.37→2.78
 heading, 0.043→0.118 translation) and stays RED — it was red, it is red,
 no baseline touched. `partial_throttle` and `bucket_game` went red
@@ -473,8 +480,8 @@ Live report that surfaced once flips were gone: under both-sticks
 (asymmetric) commands the robot pirouettes/slides instead of tracking
 (single-stick modes track fine). Headless fleet-identical probes
 (temp/tilt_grip.c, temp/tilt_glide.c, temp/tilt_tank.c; temp-only):
-combined (0.5,0.5,0.3) holds all wheels saturated (slip 0.6-1.2 m/s ≫
-VREF 5 mm/s, analytic at full 15.1 N cone) yet the chassis spins in place
+combined (0.5,0.5,0.3) holds all wheels saturated (slip 0.6-1.2 m/s,
+analytic at full 15.1 N Coulomb cone) yet the chassis spins in place
 instead of translating — and the weakest wheel (FR, +0.23 cmd) ends up
 spinning BACKWARD (-11 to -15 mean) with its thrust flipped.
 
@@ -992,7 +999,7 @@ than the commanded torque (accounting for reflected rotor inertia), not this
 gate. That change is not in the tree: it broke the stall endpoint
 (2.21 vs 3.73 N·m) and was reverted. The correct landing order is therefore
 still: (1) make the stall endpoint measurable as a *gated* test, (2) land
-delivered-torque accounting, (3) then retune lateral `VREF`. Step 1 does not
+delivered-torque accounting, (3) then retune lateral traction behavior. Step 1 does not
 exist yet, and without it steps 2 and 3 cannot be verified rather than merely
 believed. That is the actual next piece of work, and it is a test-authoring
 task, not a physics task.
@@ -1195,7 +1202,7 @@ estimator sees:
 incomplete, and a half-landed change here would make the drivetrain *report*
 worse than it *behaves* — the odometry is what a driver trusts. The correct
 landing unit is delivered-torque **plus** a slip term in the odometry model,
-then the lateral `VREF` retune on top. Doing it in the other order is what
+then the lateral traction-behavior retune on top. Doing it in the other order is what
 produced the original revert.
 
 **Open question for whoever picks this up.** `J_rotor = 3.0e-6 kg.m^2` at the
@@ -1766,7 +1773,7 @@ and eliminated, so nobody repeats them:
 
 | hypothesis | result |
 |---|---|
-| `MFS_MECANUM_ANALYTIC_VREF` too small | **flat.** 0.005→5.66, 0.05→5.84, 0.2→5.68 rad/s. Cannot reach it. |
+| `MFS_MECANUM_ANALYTIC_VREF` (retired VREF slider; now one-tick Coulomb closure) too small | **flat.** 0.005→5.66, 0.05→5.84, 0.2→5.68 rad/s. Could not reach it. |
 | the `r × F` reaction torque pumps the wheel | **no.** Removing it entirely made it *worse* (peak wheel 148 vs 61 rad/s). |
 | wheels exceed no-load speed, so [MOTOR-III] drives it | **no.** Hard-clamping every wheel's spin to ±23.35 rad/s after each step still reached −9.3 rad/s. Not downstream of motor overspeed. |
 | bound the reaction torque with the free-speed governor | **no effect at all** (bit-identical to baseline). |
@@ -1993,7 +2000,7 @@ stick after a spin bleeds -4.7 → -0.3 rad/s in 2 s instead of preserving
 the spin, so the driver no longer has to release every stick to recover.
 `yaw_stability` now runs both presets.
 
-**Deliberately NOT touched:** analytic VREF (binary lateral feel;
+**Deliberately NOT touched:** analytic lateral traction closure (binary lateral feel;
 F2 margin thin), cut slam immediacy (debounce to 3 ticks broke
 drive_directions cross-talk + heading hold — reverted with cause),
 mixer rotate authority (structural gates pin it), strafe progression
@@ -2124,12 +2131,16 @@ defects survived, all fixed same-day:
    first time and completely ungated. Fix: new gated `thermal_137`
    (registry 32 → 33). Phase A (motor-level locked-rotor dyno, fixed
    12.8 V): ceiling at tick 803, current derates 9.20 → 6.58 A, torque
-   to 1.312 N·m (71.5% of spec). Phase B (brake dyno: 60 N on the live
+   to 1.312 N·m (71.5% of spec). Phase B (brake dyno: 50 N on the live
    chassis, full command, 600 ticks — a kinematic-chassis freeze was
    TRIED AND REJECTED: it reads as 100% slip to the burnout regulation,
    which cut torque to 1.16 A/wheel and measured the governor instead
-   of the thermal path): 9.46 A total, bus 12.232 V (sag exactly
-   12.8 − 9.46×0.06), fuse untripped, wheels 81.3 °C.
+   of the thermal path): 11.60 A total, bus 12.104 V (sag exactly
+   12.8 − 11.60×0.06), fuse untripped, wheels 67.4 °C. The load was
+   reduced from 60 N when the post-solve depenetration pass stopped
+   applying an infinite floor regardless of `static_plane_enabled`;
+   this fixture has its own finite slab, and 60 N against the slab
+   alone trips the pack fuse.
 7. **[INFORM-30]** driven wheels free-run 45.5 rad/s, above the
    `timestep.max_angular_speed` inform threshold default of 30 — healthy
    wheels flagged overspeed. Inform-only (nothing clamps;
@@ -2140,3 +2151,62 @@ defects survived, all fixed same-day:
 pass=5 fail=0, info-diags 12; sanitizers clean. Yaw re-baselines quoted
 above are from the same log.
 
+## [COMPOSITE-PARITY] The MIG composite robot over-delivered drive force by up to +113% (FIXED 2026-12-14)
+
+- **Was:** the WP5 composite robot (`mfs_robot_build_composite` +
+  `ftc_robot_drive_composite`) and the body-based twin disagreed
+  catastrophically on identical commands: straight +113%, pivot +47%
+  displacement over the probe window. The composite path could not serve
+  as a physics reference at all; every number it produced was inflated.
+- **Root causes (four, compounding, all in
+  `modules/ftc/submodules/robot.c`):**
+  1. **Mis-authored wheel parts.** Wheel parts were authored with a
+     45°-yawed disc orientation `{hsq,0,hsq,0}` while the revolute axles
+     run along assembly X, and authored in assembly-local coordinates that
+     `add_composite` then rebases to the COM — burying the COM at the
+     origin and offsetting every downstream quantity read back from the
+     engine. Wheels are now identity-oriented discs authored in world
+     coordinates; wheel offsets are read back from the engine's
+     COM-relative `composite_parts[].local_position` pool (single source
+     of truth, no second copy of the geometry).
+  2. **Motors were zeroed.** The composite builder never applied motor
+     presets, so the drive tick commanded torque into zero-capability
+     motors. `motor_preset_apply()` now runs in the builder.
+  3. **Contact solver reads body-level friction.** Composite contacts
+     take `min(a.body.friction, b.body.friction)` at the solver
+     (`collision_solver.c:792`), not the per-part pool values. The
+     composite body carried the default 0.4/0.3 against tire 0.9/0.7,
+     so the robot crawled regardless of drive correctness. Builder now
+     stamps the tire pair on the composite body (per-part pool kept in
+     sync for per-part consumers).
+  4. **Drive bypassed the traction pipeline.** The old tick pushed a
+     bare torque/r impulse at the contact patch with no spin state, no
+     observer, no traction cut, no slew — force with no physics behind
+     it. The tick is now the child's exact per-wheel pipeline on an
+     explicit spin state `composite_wheel_spin[]` (axle inertia
+     `½·m·r² = 2.5e-4 kg·m²`): idle-tire hysteresis → `motor_observe` →
+     traction cut (slam 4.0 / recover 2.0, 20-tick probe) →
+     `motor_update`/`motor_update_load` → chiral yaw correction ×
+     `yaw_gov` → 0.6 N·m/tick slew → free-speed diode → idle brake →
+     floor-budget brake cap → mecanum impulse closure at the contact
+     patch with `m_eff = 1/(1/m_share + r²·invI_spin)` → patch force
+     reacts on the spin state → spin integrates with rolling resistance.
+- **Tried and rejected:** a proj² variant of the impulse closure
+  (`m_eff` with the projected lever arm squared) measured **+107%
+  over-delivery** against the child twin — rejected; the child's exact
+  `m_eff` formula is kept (documented at the call site).
+- **Residual parity (A/B probe, 2026-12-14, composite vs body twin,
+  same `drivetrain_update`):** straight +0.8%, pivot +4.1%,
+  strafe −6.5%, half-forward −24.5%. The half-forward gap is a launch
+  transient (bounded, decays over the window) and is documented in the
+  tick header comment. `composite_ab`, `composite_odometry`,
+  `composite_build`, `composite_toggle` all PASS.
+- **Not fixed here (engine-level, tracked):** composite contacts read
+  body-level friction — per-part tire friction on a composite body is
+  not expressible to the solver until the solver consumes part-pool
+  materials. The builder pins body-level fields to the tire values,
+  which is correct for a uniform-tire robot and would need revisiting
+  for mixed-tread composites.
+- **Verification:** MFS unified suite 38/38 (gated 5/0, 12 info-diags);
+  engine quick profile 134/134, 0 blocking (2026-12-14). The standalone
+  461-MFS mirror was rebuilt and re-run after the sync (same counts).

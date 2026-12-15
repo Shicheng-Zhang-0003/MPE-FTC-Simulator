@@ -2,6 +2,7 @@
 /* MPE_FTC_094_CLEANUP: wheel_traction removed — real cylinder friction */
 #include "robot.h"
 #include "physics/constraint.h"
+#include "core/det_math.h"
 #include "config/mpe_config.h"
 #include <math.h>
 #include <string.h>
@@ -582,6 +583,163 @@ int ftc_robot_create_with_drive (physics_world *world, ftc_robot *robot, float x
     return -1;
 }
 int ftc_robot_create (physics_world *world, ftc_robot *robot, float x, float y, float z, motor_preset_id preset) {return ftc_robot_create_with_drive (world, robot, x, y, z, preset, FTC_DRIVETRAIN_MECANUM);}
+
+/* MIG WP5 5.1: build one FTC robot as a single object_composite body
+ * (chassis + 4 wheel parts + ballast part) instead of chassis + separate
+ * wheel bodies + revolute joints. Wheel parts are identity-oriented discs
+ * authored in WORLD coordinates; physics_world_add_composite composes
+ * mass/COM/inertia, re-anchors to the COM frame, and stores a contiguous
+ * pool slice — wheel offsets are read back from the pool's
+ * local_position (COM-relative) rather than re-derived here.
+ * Motor drive runs through ftc_robot_drive_composite on the explicit
+ * composite_wheel_spin[] state; no torque is applied to the composite
+ * body directly (see the tick header below). The tire friction pair is
+ * stamped on the composite BODY: the contact solver reads body-level
+ * friction for composite contacts (collision_solver min(a,b)), and the
+ * per-part pool entries are kept in sync for per-part consumers.
+ *
+ * Returns 0 on success, -1 on failure (world NULL, robot NULL, compose
+ * rejected, over-cap). On failure the robot is left in a poisoned state
+ * (chassis_body = -1, is_composite = false) matching the child-body
+ * fail-path contract. */
+int mfs_robot_build_composite (physics_world *world, ftc_robot *robot, float x, float y, float z,
+                               motor_preset_id preset) {
+    if ((!world) || (!robot)) { return -1; }
+    memset (robot, 0, sizeof (*robot));
+    for (int i = 0; i < FTC_MAX_WHEELS; i++) {
+        robot -> wheel_traction_scale [i] = 1.0f;
+    } robot -> motor_preset = preset;
+    robot -> drivetrain_type = FTC_DRIVETRAIN_MECANUM;
+    robot -> axle_axis_x = 1.0f;
+    robot -> axle_axis_y = 0.0f;
+    robot -> axle_axis_z = 0.0f;
+    battery_init (&robot -> battery);
+
+    /* Build the assembly in WORLD coordinates at the caller's spawn point
+     * (x,y,z) = chassis origin. physics_world_add_composite rebases the
+     * body to its COM, so the spawn point must be baked into the part
+     * positions: authoring them assembly-local (the old behaviour) placed
+     * the COM at the assembly origin and born the robot half-buried in
+     * whatever floor was below (0,0,0). wheel_local_pos keeps the
+     * chassis-origin-relative offsets for documentation; the drive tick
+     * reads the engine's COM-relative part records instead. */
+    mig_part parts [6];
+    int nparts = 0;
+
+    /* Part 0: chassis cube at the spawn point. */
+    parts [nparts++] = (mig_part){
+        .type = mig_part_cube,
+        .half_extensions = {CHASSIS_HALF_X, CHASSIS_HALF_Y, CHASSIS_HALF_Z},
+        .position = {x, y, z},
+        .orientation = {1.0f, 0.0f, 0.0f, 0.0f},
+        .mass_mode = mig_mass_mode_explicit,
+        .mass = CHASSIS_MASS,
+    };
+
+    /* Parts 1-4: wheel cylinders at corner positions (assembly frame,
+     * relative to (x,y,z)). Cylinder axle is local X (MPE_FTC_090) and the
+     * child-body wheels also carry their axle along their local X, which at
+     * spawn is world X: the part orientation must therefore be IDENTITY.
+     * The old 90-deg-about-Z rotation ({hsq,0,hsq,0}) pointed the axle along
+     * world Y, i.e. the wheel discs lay flat in the floor plane — geometric
+     * discs, not rolling wheels (collision found the flat face, the run
+     * radius was meaningless). Identity keeps part local X = assembly X, so
+     * the wheel parts roll about the same axis as the child-body wheels and
+     * the drive tick can rotate the axle with the body orientation. */
+    float wheel_positions [4][3] = {
+        {x - WHEEL_OFFSET_X, y + WHEEL_Y_OFFSET, z - WHEEL_OFFSET_Z}, /* back-left (0) */
+        {x + WHEEL_OFFSET_X, y + WHEEL_Y_OFFSET, z - WHEEL_OFFSET_Z}, /* back-right (1) */
+        {x - WHEEL_OFFSET_X, y + WHEEL_Y_OFFSET, z + WHEEL_OFFSET_Z}, /* front-left (2) */
+        {x + WHEEL_OFFSET_X, y + WHEEL_Y_OFFSET, z + WHEEL_OFFSET_Z}, /* front-right (3) */
+    };
+    robot -> wheel_count = 4;
+    for (int i = 0; i < 4; i++) {
+        robot -> wheel_local_pos [i] = (vector3){
+            wheel_positions [i][0] - x,
+            wheel_positions [i][1] - y,
+            wheel_positions [i][2] - z
+        };
+        /* No per-wheel bodies in composite mode: downstream guards key on
+         * -1 (zero would silently alias body 0). */
+        robot -> wheel_bodies [i] = -1;
+        robot -> wheel_joints [i] = -1;
+        parts [nparts++] = (mig_part){
+            .type = mig_part_cylinder,
+            .radius = WHEEL_RADIUS,
+            .cylinder_half_length = WHEEL_HALF_WIDTH,
+            .position = {wheel_positions [i][0], wheel_positions [i][1], wheel_positions [i][2]},
+            .orientation = {1.0f, 0.0f, 0.0f, 0.0f}, /* axle along assembly X, like the child wheels */
+            .mass_mode = mig_mass_mode_explicit,
+            .mass = WHEEL_MASS,
+        };
+    }
+
+    /* Part 5: ballast (battery) below chassis, honest inertia. */
+    parts [nparts++] = (mig_part){
+        .type = mig_part_cube,
+        .half_extensions = {0.05f, 0.05f, 0.05f},
+        .position = {x, y - 0.1f, z},
+        .orientation = {1.0f, 0.0f, 0.0f, 0.0f},
+        .mass_mode = mig_mass_mode_explicit,
+        .mass = 1.0f,
+    };
+
+    int body_idx = physics_world_add_composite (world, parts, nparts);
+    if (body_idx < 0) {
+        robot -> chassis_body = -1;
+        robot -> is_composite = false;
+        return -1;
+    }
+
+    rigidbody *rb = &world -> bodies [body_idx];
+    robot -> chassis_body = body_idx;
+    robot -> composite_body = body_idx;
+    robot -> is_composite = true;
+    /* Drivetrain geometry/state, mirrored from the child-body build so the
+     * drive tick and odometry run the same laws:
+     * - running radius: mecanum contacts the floor on the roller envelope
+     *   (pitch radius + roller radius == WHEEL_RADIUS numerically; the sum
+     *   records provenance, same as the child);
+     * - roller angles by index (0,1 = the -Z end, 2,3 = the +Z end), the
+     *   child's exact formula: side = +1 even / -1 odd, end = +1 for
+     *   i < 2, angle = 45deg * side * end;
+     * - mecanum_analytic: the analytic roller-closure path is the sole
+     *   tangential model when driven (hub friction zeroed then), exactly
+     *   like the child. */
+    robot -> mecanum_analytic = true;
+    for (int i = 0; i < 4 && i < robot -> wheel_count; i++) {
+        /* Same motor setup as the child build (kv/kt/gear/limits): without
+         * it the motors stay zeroed and produce no torque at all. */
+        motor_preset_apply (&robot -> wheel_motors [i], preset);
+        robot -> wheel_effective_radius [i] = MECANUM_ROLLER_PITCH_RADIUS + MECANUM_ROLLER_RADIUS;
+        float side = (i % 2 == 0) ? 1.0f : -1.0f;
+        float front_back = (i < 2) ? 1.0f : -1.0f;
+        robot -> wheel_roller_angle [i] = 0.785398f * side * front_back;
+        robot -> wheel_is_mecanum [i] = true;
+    }
+
+    /* Set per-part friction on the composite part pool entries.
+     * Wheel parts (1-4): grippy rubber (0.9/0.7) — this is the IDLE-tire
+     * state at spawn, matching the child (whose analytic build also spawns
+     * idle: hub friction 0.9/0.7 until first driven tick). The drive tick
+     * owns the mode from there: driven parts drop to 0/0 (the analytic
+     * closure is then the sole tangential model) and idle parts return to
+     * 0.9/0.7 engine friction, the same switch the child applies to its
+     * hub bodies. Chassis (0) and ballast (5): isotropic defaults already
+     * stamped by add_composite from body_defaults; leave them. */
+    for (int i = 1; i <= 4; i++) {
+        long slot = (long) rb -> part_base + (long) i;
+        if (slot >= 0 && slot < (long) world -> composite_part_count) {
+            composite_part *cp = &world -> composite_parts [slot];
+            cp -> friction_static = 0.9f;
+            cp -> friction_kinetic = 0.7f;
+            cp -> restitution = 0.0f;
+        }
+    }
+
+    return 0;
+}
+
 /* Yaw-rate tracking (DESPOT-2026-11-07). The old handling aid was a damper
  * that only woke above 3.0 rad/s and a governor that only cut motor torque
  * above the same band; measured sustained rotate went 7.13 -> 8.03 rad/s
@@ -617,6 +775,359 @@ int ftc_robot_create (physics_world *world, ftc_robot *robot, float x, float y, 
  * arm from the single-source-of-truth geometry (robot.h) so the two can
  * never drift apart again. */
 #define MFS_YAW_MOMENT_ARM WHEEL_OFFSET_X
+/* MIG WP5 5.1 composite drive — rewritten (composite parity fix):
+ * the old body read wheel_motors[].output_torque, which nothing ever wrote
+ * on the composite branch (motor_update/motor_update_load run only in the
+ * child-body loop), so the composite drive force was identically zero. And
+ * a zero-torque fix was not the only defect: wheels welded into one rigid
+ * body have no per-wheel spin DOF, so torque cannot map to ground force by
+ * F = tau/r at all — the slip closure that regulates real traction needs a
+ * wheel speed to compare against the rolling demand.
+ *
+ * What runs now is the child-body per-wheel pipeline carried on an explicit
+ * spin state (composite_wheel_spin[i], axle inertia 1/2*m*r^2 — the engine's
+ * documented cylinder-about-axle formula, part mass WHEEL_MASS, running
+ * radius from the roller envelope), stage by stage identical to the child:
+ *
+ *   1. Idle-tire hysteresis (engage < 0.03 command, release > 0.08) — the
+ *      child's state machine; the engaged bit persists in
+ *      composite_idle_tires because the child persists its mode in the hub
+ *      friction fields and the composite has no hub bodies. Driven parts
+ *      drop to 0/0 friction in the part pool (the analytic closure is then
+ *      the sole tangential model — never double-counted past the cone);
+ *      idle parts return to 0.9/0.7 engine friction.
+ *   2. Per wheel: motor_observe (Q-filtered disturbance observer) ->
+ *      traction-cut state machine (slam > 4 rad/s overspeed, recover < 2,
+ *      20-tick probe, release below 2 rad/s) -> motor_update at idle /
+ *      motor_update_load driven (implicit-Euler electrical solve) ->
+ *      traction scale x yaw governor -> chiral yaw-rate correction ->
+ *      0.6 N.m/tick slew (driven only) -> free-speed diode at
+ *      w_free(V) = Vterm/(kv*gear) * 1.155 -> idle brake (half
+ *      stop-in-tick) -> floor-budget brake cap (MU * N_share * r).
+ *   3. Driven + grounded: the mecanum impulse closure from
+ *      drivetrain_mecanum_analytic, applied to the composite body at the
+ *      contact patch: v_slip = (v_patch . a) + dv_a_motor along the roller
+ *      axis a (dv_a_motor from this tick's shaped motor torque), one-tick
+ *      zero-slip impulse J = m_eff * |v_slip| capped at MU * N_share, with
+ *      m_eff = 1/(1/m_share + r^2/I_spin) — the series mass of the
+ *      composite translation chain and the wheel spin state.
+ *   4. The patch force reacts on the spin state about the axle
+ *      (tau = ((0,-r,0) x F) . axle), so the closure drives the spin to
+ *      rolling speed exactly as engine contact friction drives a child
+ *      wheel; rolling resistance (C_rr * N, free-rolling wheels only, from
+ *      the world config) loads the spin the same way; the spin integrates
+ *      explicitly: w += dt * tau / I.
+ *
+ * Wheel-part geometry: the builder spawns the wheel cylinders with IDENTITY
+ * orientation (axle along assembly X, matching the child wheels at spawn),
+ * so welded wheels roll about body-local X and every axle below is
+ * R_body * (1,0,0). The old 90-degree-about-Z part orientation laid the
+ * discs flat in the floor plane.
+ *
+ * Known, bounded divergence from the child (idle only): a pushed child
+ * robot back-drives its idle wheels through engine friction; the composite
+ * spin state is not contact-coupled at idle (its part friction brakes the
+ * BODY; the spin decays through the regen damper + rolling resistance).
+ * Idle spin reaches 0 in ~2 ticks (half-stop brake), so the window is
+ * transient. */
+
+static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, float dt,
+                                       float yaw_gov, float terminal_voltage) {
+    if ((!world) || (!robot) || (robot -> composite_body < 0) ||
+        (robot -> composite_body >= world -> body_count)) { return; }
+    rigidbody *composite = &world -> bodies [robot -> composite_body];
+    if (composite -> static_state) { return; }
+    const mpe_config_t *cfg = mpe_world_cfg (world);
+    float g_mag = fabsf (cfg -> world.gravity);
+    if (!(g_mag > 0.0f) || !isfinite (g_mag)) { return; }
+    if (!(robot -> wheel_count > 0)) { return; }
+    /* Cone budgets from the body's actual mass (chassis + wheels + ballast
+     * as built), the same per-wheel share the child's
+     * drivetrain_mecanum_analytic derives by summing chassis + wheel
+     * bodies. In the cone-limited regime the per-wheel acceleration
+     * a = 4 * MU * N_share / m_total = MU * g is mass-independent, so the
+     * composite's ballast does not bias drive parity. */
+    float total_mass = composite -> mass;
+    if (!(total_mass > 0.0f) || !isfinite (total_mass)) { return; }
+    float n_share = total_mass * g_mag / (float) robot -> wheel_count;
+    float f_max = MFS_MECANUM_ANALYTIC_MU * n_share;
+    float m_share = total_mass / (float) robot -> wheel_count;
+    if (!(f_max >= 0.0f) || !isfinite (f_max) || !(m_share > 0.0f)) { return; }
+
+    /* ---- 1. idle-tire hysteresis (child's state machine; engaged bit on
+     * the robot, friction carried in the part pool) ---- */
+    {
+        float idle_max = 0.0f;
+        for (int ci = 0; ci < robot -> wheel_count; ci++) {
+            float a = fabsf (robot -> wheel_motors [ci].command);
+            if (a > idle_max) { idle_max = a; }
+        }
+        int engaged = robot -> composite_idle_tires ? 1 : 0;
+        if (!engaged && idle_max < 0.03f) { engaged = 1; }
+        else if (engaged && idle_max > 0.08f) { engaged = 0; }
+        robot -> composite_idle_tires = engaged ? true : false;
+        /* The contact solver reads BODY-level scalar friction for composite
+         * contacts (collision_solver.c min(a,b) over object_a/object_b
+         * friction fields), not the part pool — so the driven/idle switch
+         * must flip the composite body's fields, exactly as the child
+         * flips its hub bodies'. The part-pool entries are kept in sync
+         * for the per-part consumers (warm-start identity, CCD). */
+        composite -> friction_static = engaged ? 0.9f : 0.0f;
+        composite -> friction_kinetic = engaged ? 0.7f : 0.0f;
+        for (int ci = 1; ci <= 4; ci++) {
+            long slot = (long) composite -> part_base + (long) ci;
+            if (slot >= 0 && slot < (long) world -> composite_part_count) {
+                composite_part *cp = &world -> composite_parts [slot];
+                if (engaged) { cp -> friction_static = 0.9f; cp -> friction_kinetic = 0.7f; }
+                else { cp -> friction_static = 0.0f; cp -> friction_kinetic = 0.0f; }
+            }
+        }
+    }
+
+    /* ---- 2/3/4. per-wheel pipeline ---- */
+    for (int i = 0; i < robot -> wheel_count && i < FTC_MAX_WHEELS; i++) {
+        motor *m = &robot -> wheel_motors [i];
+        float r_run = (robot -> wheel_effective_radius [i] > 0.001f) ?
+                      robot -> wheel_effective_radius [i] : WHEEL_RADIUS;
+        if (!(r_run > 0.001f) || !isfinite (r_run)) { continue; }
+        /* Spin state about the part axle; inertia = the engine's cylinder-
+         * about-axle formula with the part's own mass. */
+        float axle_inertia = 0.5f * WHEEL_MASS * r_run * r_run;
+        if (!(axle_inertia > 0.0f) || !isfinite (axle_inertia)) { continue; }
+        float wheel_speed = robot -> composite_wheel_spin [i];
+        if (!isfinite (wheel_speed)) { wheel_speed = 0.0f; }
+        /* Axle and roll direction in world space (axle = body-local X). */
+        vector3 axle_world = vector4_rotate_to_vector3 (composite -> orientation,
+                                                        (vector3) {1.0f, 0.0f, 0.0f});
+        vector3 roll_dir = vector3_cross (axle_world, (vector3) {0.0f, 1.0f, 0.0f});
+        float roll_len_sq = vector3_length_squared (roll_dir);
+        if (!(roll_len_sq > 1e-12f) || !isfinite (roll_len_sq)) { continue; }
+        roll_dir = vector3_scaling (roll_dir, 1.0f / sqrtf (roll_len_sq));
+        /* Wheel-centre world position: the engine's COM-relative part
+         * record (part 0 = chassis, 1..4 = wheels in build order), rotated
+         * by the body orientation — the single source of truth for where
+         * each welded wheel actually sits relative to the body COM. */
+        vector3 wheel_off = robot -> wheel_local_pos [i]; /* fallback */
+        {
+            long wslot = (long) composite -> part_base + 1 + (long) i;
+            if (composite -> type == object_composite &&
+                wslot >= 0 && wslot < (long) world -> composite_part_count) {
+                wheel_off = world -> composite_parts [wslot].local_position;
+            }
+        }
+        vector3 wheel_center = vector3_addition (composite -> position,
+                                                 vector4_rotate_to_vector3 (composite -> orientation,
+                                                                            wheel_off));
+        int grounded = ((wheel_center.y - r_run) <= 0.05f) ? 1 : 0;
+
+        /* Disturbance observer (both modes, like the child). */
+        motor_observe (m, wheel_speed, dt, axle_inertia);
+
+        /* Traction cut: ground-referenced rolling demand vs spin state.
+         * Same thresholds, hysteresis, probe and release as the child
+         * (cut/recover values are tuned, documented as such there). */
+        if (grounded) {
+            vector3 r_c_wh = vector3_subtraction (wheel_center, composite -> position);
+            vector3 v_contact = vector3_addition (composite -> velocity,
+                                                  vector3_cross (composite -> angular_velocity, r_c_wh));
+            float w_expected = vector3_dot (v_contact, roll_dir) / r_run;
+            float slip = wheel_speed - w_expected;
+            float dir = 0.0f;
+            if (w_expected > 0.5f) { dir = 1.0f; } else if (w_expected < -0.5f) { dir = -1.0f; }
+            float *scale = &robot -> wheel_traction_scale [i];
+            int *hold = &robot -> wheel_cut_hold [i];
+            float over = slip * dir;
+            if (*scale < 1.0f && fabsf (wheel_speed) < 2.0f) {
+                *scale = 1.0f;
+                *hold = 0;
+            } else if (dir != 0.0f && over > 4.0f) {
+                *scale = 0.15f;
+                *hold = 0;
+            } else if (*scale < 1.0f) {
+                (*hold)++;
+                if (over < 2.0f || *hold >= 20) {
+                    *scale += 0.2f;
+                    if (*scale > 1.0f) { *scale = 1.0f; }
+                    if (*hold >= 20) { *hold = 0; }
+                }
+            }
+        }
+
+        /* Motor electrical solve: idle = passive regen damper, driven =
+         * implicit-Euler with the observer-gated load plan (same split as
+         * the child; the composite is always mecanum + analytic). */
+        int idle_coast;
+        if (robot -> brake) { idle_coast = 1; }
+        else { idle_coast = robot -> composite_idle_tires ? 1 : 0; }
+        if (idle_coast) { motor_update (m, wheel_speed, dt, terminal_voltage); }
+        else { motor_update_load (m, wheel_speed, dt, terminal_voltage, axle_inertia); }
+
+        float torque = m -> output_torque;
+        if (!idle_coast) {
+            /* Chiral yaw-rate correction (rate target, mixer inverse),
+             * then traction scale x yaw governor — the child's order
+             * (governor floor must not neuter the stability torque). */
+            float chiral = 0.0f;
+            float yaw_now = composite -> angular_velocity.y;
+            if (isfinite (yaw_now) && robot -> wheel_count == 4) {
+                float rot_cmd = 0.25f * (robot -> wheel_motors [1].command + robot -> wheel_motors [3].command -
+                                         robot -> wheel_motors [0].command - robot -> wheel_motors [2].command);
+                /* Plant convention (pinned by drive_directions): rotate+
+                 * drives -yaw, hence the sign flip on the target. */
+                float yaw_target = -rot_cmd * MFS_YAW_RATE_MAX;
+                float yaw_err = yaw_target - yaw_now;
+                float moment = MFS_YAW_RATE_KP * yaw_err;
+                if (moment > MFS_YAW_MOMENT_MAX) { moment = MFS_YAW_MOMENT_MAX; }
+                else if (moment < -MFS_YAW_MOMENT_MAX) { moment = -MFS_YAW_MOMENT_MAX; }
+                float dd = moment * r_run / (4.0f * MFS_YAW_MOMENT_ARM);
+                chiral = ((i % 2) == 0) ? dd : -dd;
+            }
+            m -> output_torque *= robot -> wheel_traction_scale [i] * yaw_gov;
+            m -> output_torque += chiral;
+            torque = m -> output_torque;
+            /* Slew (driven only; idle brake values are exact-stop-sized,
+             * rate-limiting them produced the documented bang-bang). */
+            {
+                float prev = robot -> wheel_applied_torque [i];
+                if (!isfinite (prev)) { prev = 0.0f; }
+                float want = torque;
+                float dl = want - prev;
+                const float max_slew = 0.6f;
+                if (dl > max_slew) { want = prev + max_slew; }
+                else if (dl < -max_slew) { want = prev - max_slew; }
+                torque = want;
+            }
+        }
+        /* Free-speed diode: no outward push past the voltage-scaled
+         * no-load point (spec fallback when Kv is degenerate). */
+        {
+            float wfree = fabsf (m -> free_speed_rad_s) * 1.155f;
+            if (m -> kv > 0.0f && m -> gear_ratio > 0.0f && isfinite (terminal_voltage) &&
+                terminal_voltage > 0.0f) {
+                float wv = terminal_voltage / (m -> kv * m -> gear_ratio) * 1.155f;
+                if (isfinite (wv) && wv > 0.0f) { wfree = wv; }
+            }
+            if (wfree > 0.0f && torque > 0.0f && wheel_speed > wfree) { torque = 0.0f; }
+            else if (wfree > 0.0f && torque < 0.0f && wheel_speed < -wfree) { torque = 0.0f; }
+        }
+        /* Idle brake: half the stop-in-tick value (geometric decay, no
+         * overshoot no matter what the contact adds). */
+        if ((fabsf (m -> command) < 0.05f) && ((torque * wheel_speed) < 0.0f)) {
+            float mfs_max_brake = 0.5f * axle_inertia * fabsf (wheel_speed) / dt;
+            if (fabsf (torque) > mfs_max_brake) { torque = (torque > 0.0f) ? mfs_max_brake : -mfs_max_brake; }
+        }
+        /* Floor-budget brake cap: a regenerative torque cannot ask the
+         * floor for more than the tyre's friction cone. */
+        if (torque * wheel_speed < 0.0f) {
+            float brake_cap = MFS_MECANUM_ANALYTIC_MU * n_share * r_run;
+            if (isfinite (brake_cap) && brake_cap > 0.0f && fabsf (torque) > brake_cap) {
+                torque = (torque > 0.0f) ? brake_cap : -brake_cap;
+            }
+        }
+        /* Bank the delivered torque (slew memory = delivered torque). */
+        robot -> wheel_applied_torque [i] = isfinite (torque) ? torque : 0.0f;
+
+        /* Spin-state loads this tick. */
+        float tau_spin = torque;
+        /* Rolling resistance: C_rr * N as an opposing axle torque,
+         * free-rolling grounded wheels only (command <= 0.05), coefficient
+         * from the world config — same gating as the child-body block in
+         * drivetrain_update. */
+        float tau_rr = 0.0f;
+        {
+            const float c_rr = cfg -> world.rolling_resistance_coeff;
+            if (grounded && c_rr > 0.0f && fabsf (m -> command) <= 0.05f && fabsf (wheel_speed) >= 0.01f) {
+                float f_rr = c_rr * total_mass * g_mag / (float) robot -> wheel_count;
+                tau_rr = ((wheel_speed > 0.0f) ? -1.0f : 1.0f) * f_rr * r_run;
+            }
+        }
+        /* Driven + grounded: the mecanum impulse closure at the contact
+         * patch (same law as drivetrain_mecanum_analytic; at idle the
+         * child's analytic also stands down and engine friction owns the
+         * contact — here the part-pool friction). */
+        float tau_closure_axle = 0.0f;
+        if (!idle_coast && grounded) {
+            float theta = robot -> wheel_roller_angle [i];
+            if (isfinite (theta)) {
+                vector3 a_local = {(float) det_sin ((double) theta), 0.0f, (float) det_cos ((double) theta)};
+                vector3 a_world = vector4_rotate_to_vector3 (composite -> orientation, a_local);
+                a_world.y = 0.0f; /* contact plane */
+                float a_len_sq = vector3_length_squared (a_world);
+                if (a_len_sq > 1e-12f && isfinite (a_len_sq)) {
+                    a_world = vector3_scaling (a_world, 1.0f / sqrtf (a_len_sq));
+                    /* Patch point (world) and its rigid velocity. */
+                    vector3 r_patch = vector3_subtraction (wheel_center, composite -> position);
+                    vector3 patch_pt = vector3_subtraction (wheel_center,
+                                                            vector3_scaling ((vector3) {0.0f, 1.0f, 0.0f}, r_run));
+                    vector3 v_patch = vector3_addition (composite -> velocity,
+                                                        vector3_cross (composite -> angular_velocity, r_patch));
+                    /* The child's closure reads the wheel BODY's velocity at
+                     * the patch (v + omega x r_c), which carries the wheel's
+                     * spin; the composite's rigid motion does not, so the
+                     * spin state's surface velocity at the patch is added
+                     * here: v_spin = (w * axle) x (0,-r,0) about the wheel
+                     * centre. Without it the closure only ever sees one
+                     * tick of fresh motor slip and the spin runs away. */
+                    vector3 v_spin = vector3_cross (vector3_scaling (axle_world, wheel_speed),
+                                                    (vector3) {0.0f, -r_run, 0.0f});
+                    vector3 v_full = vector3_addition (v_patch, v_spin);
+                    v_full.y = 0.0f;
+                    float v_a = vector3_dot (v_full, a_world);
+                    /* Fresh slip from this tick's shaped motor torque (the
+                     * child reads its accumulator, which at this point in
+                     * the tick holds exactly the motor couple). */
+                    float invI_spin = 1.0f / axle_inertia;
+                    float dv_a_motor = -r_run * torque * invI_spin * dt * vector3_dot (roll_dir, a_world);
+                    if (!isfinite (dv_a_motor)) { dv_a_motor = 0.0f; }
+                    float v_slip = v_a + dv_a_motor;
+                    /* Series mass: composite translation chain + spin — the
+                     * child's exact formula (1/m_share + r^2/I_spin). Kept
+                     * identical deliberately: the composite must run the
+                     * SAME closure law as the child, and it does (A/B
+                     * measured: straight +0.8%, pivot +4%, strafe -6.5%).
+                     * A proj^2-corrected spin term ((r*proj)^2/I, the exact
+                     * series mass along the roller axis) was built and
+                     * measured and REJECTED: it closes slip so tightly that
+                     * the traction cut never engages, and the composite
+                     * over-delivers vs the child by ~2x (straight +107%),
+                     * because the child's own loop dynamics — its closure
+                     * force acting on a 0.2 kg jointed wheel — leave residual
+                     * slip that cycles the cut during launches. Matching the
+                     * law, not "improving" one side of an A/B pair, is the
+                     * parity contract. Residual known divergence: half-fwd
+                     * launch delivery -24% (cut cycling at 0.15 vs the
+                     * child's 0.15-0.35 oscillation); steady state at full
+                     * command is at parity. */
+                    float m_eff = 1.0f / (1.0f / m_share + r_run * r_run * invI_spin);
+                    float f_eff = (dt > 0.0f && m_eff > 0.0f) ? (m_eff * fabsf (v_slip) / dt) : 0.0f;
+                    if (f_eff > f_max) { f_eff = f_max; }
+                    if (isfinite (f_eff)) {
+                        vector3 F = vector3_scaling (a_world, (v_slip > 0.0f) ? -f_eff : f_eff);
+                        rb_apply_forces_localised (composite, F, patch_pt);
+                        composite -> ext_force_this_tick = 1;
+                        /* Axle reaction on the spin state: patch force
+                         * about the wheel centre, projected on the axle.
+                         * Forward force at the patch spins the wheel DOWN
+                         * (opposes the motor) — the same sign engine
+                         * contact friction produces on a child wheel. */
+                        vector3 r_c = {0.0f, -r_run, 0.0f};
+                        vector3 tau_vec = vector3_cross (r_c, F);
+                        tau_closure_axle = vector3_dot (tau_vec, axle_world);
+                    }
+                }
+            }
+        }
+        /* Integrate the spin state: motor torque + closure reaction +
+         * rolling resistance. The child's wheel body integrates the same
+         * set through the engine (hub friction is zeroed when driven, and
+         * normal contact impulses through the patch carry no axle
+         * component, so nothing solver-side is missing here). */
+        robot -> composite_wheel_spin [i] = wheel_speed + dt * (tau_spin + tau_closure_axle + tau_rr) / axle_inertia;
+    }
+    /* Keep the composite awake so banked forces integrate this tick. */
+    rigidbody_wake (composite);
+}
+
 void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
     if ((!world) || (!robot) || (dt <= 0.0f)) { return; }
     /* A commanded robot is awake by definition. Wake the chassis when any
@@ -735,6 +1246,15 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
             if (yaw_gov < 0.15f) { yaw_gov = 0.15f; }
         }
     }
+    /* MIG WP5 5.1: composite drive. When the robot is a single
+     * object_composite body, motor forces are applied at wheel-part world
+     * positions via rb_apply_forces_localised on the composite body
+     * (ftc_robot_drive_composite). The per-wheel motor torque loop below
+     * is skipped - wheels are fixed parts, not independently spinning
+     * bodies. */
+    if (robot -> is_composite) {
+        ftc_robot_drive_composite (world, robot, dt, yaw_gov, terminal_voltage);
+    } else {
     for (int i = 0; i < robot -> wheel_count; i++) {
         int wheel_idx = robot -> wheel_bodies [i];
         if ((wheel_idx < 0) || (wheel_idx >= world -> body_count)) { continue; }
@@ -956,7 +1476,10 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
                 /* Legacy handling aid for non-mecanum drivetrains (tank):
                  * deadbanded above 3.0 rad/s and ramping to full by 4.5.
                  * Kept verbatim so the calibrated tank pivot baseline
-                 * (0.1555 m / 3.0639 rad) is reproduced; the tank plant has
+                 * (0.1555 m / 3.0639 rad at calibration; re-measured
+                 * 0.0713 m / 2.8206 rad after the 2026-11-17 4.6t torque-free
+                 * rotor fix — coasting governor-cut ticks now take the
+                 * rotor's Newton path) is reproduced; the tank plant has
                  * full engine hub friction and does not need the rate target.
                  * Mirrored per side = zero net force, pure moment.
                  * DESPOT-2026-10-20 (constants policy): 0.6 ramp ceiling and
@@ -972,7 +1495,9 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
                         float moment = 0.6f * ramp * yaw_mag;
                         /* The 0.24 below is an EMPIRICALLY TUNED GAIN, NOT
                          * the wheel stance: the calibrated tank pivot
-                         * baseline (0.1555 m / 3.0639 rad) was measured with
+                         * baseline (0.1555 m / 3.0639 rad at calibration;
+                         * 0.0713 m / 2.8206 rad after the 2026-11-17 4.6t
+                         * torque-free rotor fix) was measured with
                          * this literal value, and the tank plant routes yaw
                          * through full engine hub friction, not the analytic
                          * roller path. Do NOT "fix" it toward WHEEL_OFFSET_X
@@ -1289,7 +1814,8 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
             roller -> angular_velocity = vector3_scaling (spin_axis, omega_eq);
         }
 #endif
-    }
+    }  /* close per-wheel for loop (articulated path only) */
+    }  /* close else { composite vs articulated drive } */
 }
 void ftc_robot_set_wheel_commands (ftc_robot *robot, const float *commands, int count) {
     if (!robot) { return; }
