@@ -1,0 +1,55 @@
+name: MFS standalone suite + twin-tree sync
+
+# 2026-12-20: this repo had NO CI — every guard it advertises (the gated
+# 38-test suite, the sanitizer profile, sync_mfs_check.sh against the 475
+# twin) only ran when a human remembered to type the command. One workflow
+# now runs the two that matter on every push/PR.
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  suite-and-sync:
+    name: sync guard + make test + 38-test gated suite
+    runs-on: ubuntu-24.04
+    steps:
+      # Layout matters: build_tests.sh, makefile and sync_mfs_check.sh all
+      # discover the engine through the sibling path
+      # ../475-MPE/v16R1/src, so the two repositories must land side by
+      # side under the workspace with their real directory names.
+      - name: Checkout MFS (standalone)
+        uses: actions/checkout@v4
+        with:
+          path: 461-MFS
+
+      - name: Checkout MPE (engine twin)
+        uses: actions/checkout@v4
+        with:
+          repository: Shicheng-Zhang-0003/Miniature_Physics_Engine
+          path: 475-MPE
+
+      # Same toolchain as the 475 full profile: GTK4/epoxy let
+      # gui_robot_registry.c compile instead of taking build_tests.sh's
+      # silent [SKIP] path, so all 46 sources are covered here.
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libepoxy-dev
+
+      # Exit codes are load-bearing: 0 = in sync, 1 = drift, 2 = guard is
+      # BLIND (twin not found). Any non-zero must fail the job.
+      - name: Twin-tree sync guard (standalone vs embedded)
+        run: bash sync_mfs_check.sh
+        working-directory: 461-MFS
+
+      - name: Thin-.so builds + module_1 test
+        run: make && make test
+        working-directory: 461-MFS
+
+      # The gated suite: build_tests.sh exits non-zero on any gated fail
+      # (ungated diags and documented XFAILs stay non-blocking).
+      - name: Full FTC suite (gated)
+        run: ./build_tests.sh
+        working-directory: 461-MFS

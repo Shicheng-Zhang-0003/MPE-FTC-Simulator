@@ -19,6 +19,10 @@ plugins/
 # Editor / OS noise
 *.swp
 *~
+# Backup variants (*.bak, *.bak-*): mirrors the 475 rule set so the
+# hyphen-variant gap that tracked seven .bak-* files there cannot recur here.
+*.bak
+*.bak-*
 .DS_Store
 compile_commands.json
 .cache/

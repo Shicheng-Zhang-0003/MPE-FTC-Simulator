@@ -12,11 +12,11 @@ contained within the overarching MFS module ecosystem. (Previously
 history preserved via `git mv`.)
 
 ```
-v15S/src/ecosystem/mfs/                  # MFS root ("mfs-simulator")
+v16R1/src/ecosystem/mfs/                  # MFS root ("mfs-simulator")
   readme.md                              # this file
   Makefile                               # unified standalone build (thin .so, build/ objs)
   mfs_sources.mk                         # canonical engine+FTC file lists (mirrored in build_tests.sh)
-  build_tests.sh                         # FTC/robotics test build + run (17 gated (unified) + build checks + ungated diags)
+  build_tests.sh                         # FTC/robotics test build + run (38 gated (unified) + build checks + ungated diags)
   mfs_ecosystem.c                        # overarching descriptor: registers
                                          #   modules/module_1 + modules/ftc
   mfs_internal.c/.h                      # internal static module registry
@@ -59,7 +59,7 @@ v15S/src/ecosystem/mfs/                  # MFS root ("mfs-simulator")
                                          # mpe_ftc.so lands here
 ```
 
-Kernel interface (`v15S/src/ecosystem/`, one level up, NOT MFS) holds the
+Kernel interface (`v16R1/src/ecosystem/`, one level up, NOT MFS) holds the
 MEI registry (`mpe_ecosystem.h/.c`) every ecosystem plugs into.
 
 ## Include convention
@@ -102,10 +102,10 @@ Design rules modules follow (and future modules should too):
 
 ## Build & run
 
-From `v15S/src` (canonical — what CI and the release ritual use):
+From `v16R1/src` (canonical — what CI and the release ritual use):
 
 ```
-ecosystem/mfs/build_tests.sh            # full FTC suite (17 inner via unified mfs_suite --all, + build checks + ungated diags)
+ecosystem/mfs/build_tests.sh            # full FTC suite (38 inner via unified mfs_suite --all, + build checks + ungated diags)
 ecosystem/mfs/build_tests.sh --build-only
 ```
 
@@ -123,7 +123,7 @@ what `mod load ecosystem/mfs/plugins/mpe_ftc.so` and the hotload test use
 
 Standalone, from a bare 461-MFS checkout (dual-mode since 2026-09-28 —
 same file, auto-discovers the engine via `$MFS_ENGINE_SRC` or sibling
-`../475-MPE/v15S/src`):
+`../475-MPE/v16R1/src`):
 
 ```
 ./build_tests.sh [--build-only]   # full suite, outputs under ./temp/ftc_tests
@@ -132,7 +132,7 @@ make && make test                 # thin .so files + module_1 test
 
 Thin-`.so` builds (either tree): `make` produces `mfs_module_1.so`,
 `mfs_ecosystem.so`, `plugins/mpe_ftc.so`; `make test` runs the module_1
-test. Out-of-tree engine work needs nothing else; or from `v15S/src`:
+test. Out-of-tree engine work needs nothing else; or from `v16R1/src`:
 `make mfs_ecosystem.so`.
 
 Inside the engine terminal (no rebuild needed — full drive session).
